@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# hypr-mini.sh — Arch + Hyprland minimal desktop, 2025-ready
+# Repo-first installs, AUR only when required. Includes QoL toggles.
+
+set -Eeuo pipefail
+
+# ────────────────────── toggles ──────────────────────
+PROFILE="minimal"          # minimal | full
+ENABLE_QOL=true            # common comfort tools
+ENABLE_DEV=true            # fzf, ripgrep, bat, eza, etc.
+ENABLE_THEMES=true         # cursors, kvantum, extra GTK themes
+ENABLE_AVAHI=false         # .local discovery on LAN
+ENABLE_FLATPAK=false       # sandboxed apps (optional)
+ENABLE_FIREWALL=false      # ufw + gufw
+SEMI_TRANSPARENT=true      # Hyprland semi-transparent defaults
+
+# ────────────────────── cosmetics/log ──────────────────────
+CNT="[\e[36mNOTE\e[0m]" COK="[\e[32mOK\e[0m]" CER="[\e[31mERR\e[0m]" CAC="[\e[33mACT\e[0m]"
+LOG="$(pwd)/install.log"; : >"$LOG"
+trap 'echo -e "\n$CER failed at line $LINENO. See $LOG" >&2' ERR
+say(){ echo -e "$CNT - $*"; }
+ok(){ echo -e "$COK - $*"; }
+die(){ echo -e "$CER - $*" >&2; exit 1; }
+
+repo_has(){ pacman -Si "$1" &>/dev/null; }
+installed(){ pacman -Q "$1" &>/dev/null || yay -Q "$1" &>/dev/null; }
+install(){
+  local p="$1"
+  if installed "$p"; then ok "$p already installed"; return 0; fi
+  echo -en "$CNT - installing $p ..."
+  if repo_has "$p"; then sudo pacman -S --noconfirm --needed "$p" &>>"$LOG"
+  else yay -S --noconfirm --needed "$p" &>>"$LOG"
+  fi
+  ok "done"
+}
+
+# ────────────────────── package sets ──────────────────────
+CORE_MINIMAL=(
+  hyprland waybar mako wofi wlogout swww
+  kitty grim slurp swappy
+  wl-clipboard cliphist
+  polkit-gnome
+  pipewire wireplumber pipewire-alsa pipewire-pulse
+  networkmanager network-manager-applet
+  gvfs thunar thunar-archive-plugin file-roller
+  gtk3 qt5-wayland qt6-wayland qt5ct qt6ct
+  xdg-desktop-portal xdg-desktop-portal-hyprland
+  ttf-jetbrains-mono-nerd noto-fonts-emoji papirus-icon-theme
+  nwg-look     # renamed from nwg-look-bin
+)
+
+CORE_FULL=(
+  "${CORE_MINIMAL[@]}"
+  firefox mpv pavucontrol brightnessctl bluez bluez-utils blueman
+)
+
+QOL_PACKS=(
+  neovim unzip p7zip unrar xdg-utils reflector ntfs-3g
+  copyq playerctl helvum # audio tool & clipboard manager
+  jq # (already in many scripts, keep here for convenience)
+)
+
+DEV_PACKS=( git fzf ripgrep bat eza )
+THEME_PACKS=( hyprpaper kvantum kvantum-theme-arc bibata-cursor-theme gsettings-desktop-schemas gnome-themes-extra )
+AVAHI_PACKS=( avahi nss-mdns )
+FLATPAK_PACKS=( flatpak )
+FIREWALL_PACKS=( ufw gufw )
+
+# ────────────────────── preflight ──────────────────────
+clear
+say "Hyprland minimal (profile: $PROFILE). This will install repo packages and a few optional QoL tools."
+read -rp "$(echo -e "$CAC - Continue? (y/N) ")" x; [[ $x =~ ^[Yy]$ ]] || exit 0
+
+need(){ command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
+need sudo; need pacman
+
+say "Refreshing keys & package DBs… (logging to $LOG)"
+sudo pacman -Sy --noconfirm archlinux-keyring &>>"$LOG"
+sudo pacman -Syyu --noconfirm &>>"$LOG"
+
+# pacman.conf sanity: duplicates cause “database already registered”
+dupes=$(awk '/^\[.*\]$/{gsub(/[\[\]]/,"");c[$0]++} END{for(k in c) if(c[k]>1) print k" x"c[k]}' /etc/pacman.conf || true)
+if [[ -n "$dupes" ]]; then
+  echo -e "$CER Duplicate repo blocks in /etc/pacman.conf:\n$dupes"
+  echo -e "$CAC Remove duplicates and ensure [community] is not present. Opening editor…"
+  sudo ${EDITOR:-nano} /etc/pacman.conf
+  sudo pacman -Syyu --noconfirm &>>"$LOG"
+fi
+
+# yay (AUR helper)
+if ! command -v yay >/dev/null 2>&1; then
+  say "Installing yay…"
+  sudo pacman -S --noconfirm --needed git base-devel &>>"$LOG"
+  tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+  git clone https://aur.archlinux.org/yay.git "$tmp/yay" &>>"$LOG"
+  (cd "$tmp/yay" && makepkg -si --noconfirm &>>"$LOG")
+  ok "yay installed"
+fi
+
+# quick sync for yay
+yay -Syy --noconfirm &>>"$LOG" || true
+
+# ────────────────────── install core ──────────────────────
+GPU=$(lspci -nnk | grep -A2 -E "(VGA|3D)" || true)
+IS_NVIDIA=false; IS_AMD=false; IS_INTEL=false
+echo "$GPU" | grep -qi nvidia && IS_NVIDIA=true
+echo "$GPU" | grep -qi amd    && IS_AMD=true
+echo "$GPU" | grep -qi intel  && IS_INTEL=true
+
+PKGS=()
+if [[ "$PROFILE" == "full" ]]; then
+  PKGS+=( "${CORE_FULL[@]}" )
+else
+  PKGS+=( "${CORE_MINIMAL[@]}" )
+fi
+
+say "Installing core desktop packages…"
+for p in "${PKGS[@]}"; do install "$p"; done
+
+# GPU drivers
+if $IS_NVIDIA; then
+  say "NVIDIA detected → installing dkms + utils"
+  install linux-headers
+  install nvidia-dkms
+  install nvidia-utils
+  echo "options nvidia-drm modeset=1" | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
+  sudo sed -i 's/^MODULES=.*/MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)/' /etc/mkinitcpio.conf
+  sudo mkinitcpio -P &>>"$LOG" || true
+elif $IS_AMD; then
+  say "AMD GPU → mesa + vulkan-radeon"
+  install mesa
+  install vulkan-radeon
+elif $IS_INTEL; then
+  say "Intel GPU → mesa + vulkan-intel"
+  install mesa
+  install vulkan-intel
+else
+  say "Unknown GPU; leaving defaults."
+fi
+
+# Correct portals: keep only generic + hyprland to avoid “config missing” nags
+say "Adjusting XDG portals…"
+sudo pacman -Rns --noconfirm xdg-desktop-portal-gtk xdg-desktop-portal-gnome &>>"$LOG" || true
+systemctl --user stop xdg-desktop-portal.service 2>/dev/null || true
+systemctl --user stop xdg-desktop-portal-hyprland.service 2>/dev/null || true
+
+# Services
+sudo systemctl enable --now NetworkManager.service &>>"$LOG" || true
+sudo systemctl enable --now bluetooth.service     &>>"$LOG" || true
+
+# Env
+sudo tee /etc/environment >/dev/null <<'EOF'
+XDG_CURRENT_DESKTOP=Hyprland
+XDG_SESSION_TYPE=wayland
+QT_QPA_PLATFORM=wayland
+QT_QPA_PLATFORMTHEME=qt6ct
+GTK_THEME=Adwaita-dark
+EOF
+
+# ────────────────────── QoL / optional packs ──────────────────────
+if $ENABLE_QOL; then
+  say "Installing QoL tools…"
+  for p in "${QOL_PACKS[@]}"; do install "$p"; done
+fi
+
+if $ENABLE_DEV; then
+  say "Installing developer comfort tools…"
+  for p in "${DEV_PACKS[@]}"; do install "$p"; done
+fi
+
+if $ENABLE_THEMES; then
+  say "Installing extra themes/cursor/Kvantum…"
+  for p in "${THEME_PACKS[@]}"; do install "$p"; done
+fi
+
+if $ENABLE_AVAHI; then
+  say "Enabling Avahi (.local discovery)…"
+  for p in "${AVAHI_PACKS[@]}"; do install "$p"; done
+  sudo systemctl enable --now avahi-daemon.service &>>"$LOG" || true
+  # Suggest nsswitch tweak (manual to avoid clobbering):
+  echo -e "$CAC Edit /etc/nsswitch.conf line 'hosts:' to include mdns_minimal [NOTFOUND=return] before resolve"
+fi
+
+if $ENABLE_FLATPAK; then
+  say "Installing Flatpak…"
+  for p in "${FLATPAK_PACKS[@]}"; do install "$p"; done
+fi
+
+if $ENABLE_FIREWALL; then
+  say "Setting up UFW…"
+  for p in "${FIREWALL_PACKS[@]}"; do install "$p"; done
+  sudo ufw default deny incoming  &>>"$LOG" || true
+  sudo ufw default allow outgoing &>>"$LOG" || true
+  sudo ufw enable                 &>>"$LOG" || true
+fi
+
+# ────────────────────── minimal configs ──────────────────────
+mkdir -p "$HOME/.config/"{hypr,waybar,mako,wofi}
+
+# Hyprland config
+cat > "$HOME/.config/hypr/hyprland.conf" <<EOF
+monitor=,preferred,auto,1
+env = XCURSOR_SIZE,24
+exec-once = /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
+exec-once = dbus-update-activation-environment --systemd --all
+exec-once = systemctl --user import-environment
+exec-once = swww init
+exec-once = waybar
+exec-once = mako
+
+input { kb_layout = us; follow_mouse = 1; }
+
+general {
+  gaps_in = 6
+  gaps_out = 12
+  border_size = 2
+  col.active_border = rgba(88ccffcc)
+  col.inactive_border = rgba(00000066)
+}
+decoration {
+  rounding = 8
+  $( $SEMI_TRANSPARENT && echo "active_opacity = 0.92" || echo "active_opacity = 1.0" )
+  $( $SEMI_TRANSPARENT && echo "inactive_opacity = 0.85" || echo "inactive_opacity = 1.0" )
+  blur = yes
+  blur_size = 6
+  blur_passes = 2
+  drop_shadow = yes
+  shadow_range = 20
+  shadow_render_power = 3
+}
+layerrule = blur, waybar
+layerrule = ignorezero, waybar
+opacityrule = 0.92, class:^(kitty)$
+opacityrule = 0.92, class:^(firefox)$
+
+\$mod = SUPER
+bind = \$mod, RETURN, exec, kitty
+bind = \$mod, SPACE, exec, wofi --show drun
+bind = \$mod, Q, killactive
+bind = \$mod, E, exec, thunar
+bind = \$mod, F, fullscreen, 0
+bind = \$mod, V, togglefloating
+bind = \$mod, M, exec, makoctl dismiss -a
+bind = \$mod, R, exec, nwg-look
+
+bind = \$mod, H, movefocus, l
+bind = \$mod, L, movefocus, r
+bind = \$mod, K, movefocus, u
+bind = \$mod, J, movefocus, d
+bind = \$mod SHIFT, H, movewindow, l
+bind = \$mod SHIFT, L, movewindow, r
+bind = \$mod SHIFT, K, movewindow, u
+bind = \$mod SHIFT, J, movewindow, d
+
+bind = \$mod, 1, workspace, 1
+bind = \$mod, 2, workspace, 2
+bind = \$mod, 3, workspace, 3
+bind = \$mod, 4, workspace, 4
+bind = \$mod, 5, workspace, 5
+
+bind = \$mod, S, exec, grim -g "\$(slurp)" - | wl-copy
+EOF
+
+# Waybar
+cat > "$HOME/.config/waybar/config.jsonc" <<'EOF'
+{
+  "layer": "top",
+  "position": "top",
+  "height": 28,
+  "modules-left": ["hyprland/workspaces"],
+  "modules-center": ["clock"],
+  "modules-right": ["pulseaudio", "network", "cpu", "memory"],
+  "pulseaudio": { "format": "{volume}% ", "tooltip": false },
+  "network": { "format-wifi": "{essid} ", "format-ethernet": "ETH ", "tooltip": false },
+  "clock": { "format": "{:%a %b %d  %I:%M %p}" }
+}
+EOF
+
+cat > "$HOME/.config/waybar/style.css" <<'EOF'
+* { font-family: "JetBrainsMono Nerd Font", monospace; font-size: 12pt; }
+window { background: rgba(20,20,26,0.35); }
+#clock, #pulseaudio, #network, #cpu, #memory { padding: 0 10px; }
+EOF
+
+# Mako
+cat > "$HOME/.config/mako/config" <<'EOF'
+font=JetBrainsMono Nerd Font 12
+anchor=top-right
+background-color=#111111cc
+text-color=#eeeeeeff
+border-size=2
+border-color=#66aaffcc
+default-timeout=4000
+EOF
+
+# Wofi
+cat > "$HOME/.config/wofi/config" <<'EOF'
+width=600
+height=360
+insensitive=true
+allow_markup=true
+EOF
+cat > "$HOME/.config/wofi/style.css" <<'EOF'
+window { background-color: rgba(10,10,14,0.8); }
+EOF
+
+# Starship prompt nice by default
+if ! grep -q 'starship init bash' "$HOME/.bashrc" 2>/dev/null; then
+  echo -e '\n# Starship prompt\neval "$(starship init bash)"' >> "$HOME/.bashrc"
+fi
+
+ok "All set. Configs are in ~/.config. Log at $LOG"
+echo -e "$CAC - Set a wallpaper once:  swww img /usr/share/backgrounds/archlinux/archwave.png"
+echo -e "$CAC - Dismiss any stubborn bar:  makoctl dismiss -a && hyprctl reload"
+echo -e "$CAC - Start Hyprland from TTY:  exec hyprland"
